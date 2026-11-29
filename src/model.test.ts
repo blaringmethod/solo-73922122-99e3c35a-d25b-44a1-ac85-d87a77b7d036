@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   derive,
+  earlyPrintMarks,
+  inkLayers,
   keyOf,
   newState,
+  plateReadiness,
   remainingPlates,
   solveShortest,
+  validatePrintTime,
   type State,
 } from './model';
 import { buildSample } from './sample';
@@ -210,5 +214,116 @@ describe('求解器', () => {
     s.locked = true;
     const d = derive(s);
     expect(d.plan).toEqual([1, 2]);
+  });
+});
+
+describe('干燥计时与早印', () => {
+  /** 1×1：版1 红 10 秒干，版2 蓝 20 秒干。 */
+  function oneCell(): State {
+    const s = newState(1, 1);
+    s.target = [['blue']];
+    s.plates = [
+      { id: 1, color: 'red', drySeconds: 10, cells: [keyOf(0, 0)] },
+      { id: 2, color: 'blue', drySeconds: 20, cells: [keyOf(0, 0)] },
+    ];
+    s.locked = true;
+    s.startedAtMs = 1_000_000;
+    return s;
+  }
+
+  it('本次实印时旧墨没干：标早印，实印照录', () => {
+    const s = oneCell();
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0)], atSec: 0 });
+    s.prints.push({ plateId: 2, cells: [keyOf(0, 0)], atSec: 5 }); // 红要 10 秒才干
+    const d = derive(s, 1_000_000 + 5_000);
+    expect(d.earlyMarks).toHaveLength(1);
+    expect(d.earlyMarks[0].cell).toBe(keyOf(0, 0));
+    expect(d.earlyMarks[0].printIndex).toBe(1);
+    expect(d.earlyMarks[0].wetLayers.map((l) => l.plateId)).toEqual([1]);
+    expect(d.wetEarlyCells.has(keyOf(0, 0))).toBe(true);
+    // 实印照录：纸面是后印的蓝
+    expect(d.paper[0][0]).toBe('blue');
+    expect(s.prints).toHaveLength(2);
+    expect(d.solved).toBe(true);
+  });
+
+  it('旧墨已干时不算早印', () => {
+    const s = oneCell();
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0)], atSec: 0 });
+    s.prints.push({ plateId: 2, cells: [keyOf(0, 0)], atSec: 10 });
+    const d = derive(s, 1_000_000 + 10_000);
+    expect(d.earlyMarks).toHaveLength(0);
+  });
+
+  it('等干后早印标记仍可查，但不再算「当前未干」', () => {
+    const s = oneCell();
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0)], atSec: 0 });
+    s.prints.push({ plateId: 2, cells: [keyOf(0, 0)], atSec: 5 });
+    const d = derive(s, 1_000_000 + 60_000); // 早已过红墨干透时刻
+    expect(d.earlyMarks).toHaveLength(1);
+    expect(d.earlyMarks[0].driesAtSec).toBe(10);
+    expect(d.wetEarlyCells.size).toBe(0);
+  });
+
+  it('被盖住的墨层仍要等满自己的干燥时间；取最上层', () => {
+    const s = oneCell();
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0)], atSec: 0 }); // 红，10 秒
+    s.prints.push({ plateId: 2, cells: [keyOf(0, 0)], atSec: 2 }); // 蓝，2+20=22 秒
+    s.plates.push({ id: 3, color: 'yellow', drySeconds: 1, cells: [keyOf(0, 0)] });
+    const layers = inkLayers(s.plates, s.prints);
+    expect(layers[keyOf(0, 0)].map((l) => [l.plateId, l.dryAtSec])).toEqual([
+      [1, 10],
+      [2, 22],
+    ]);
+    const ready = plateReadiness(s.plates[2], layers, s.startedAtMs, 1_000_000 + 5_000);
+    expect(ready.readyAtSec).toBe(22);
+    expect(ready.remainSec).toBe(17);
+  });
+
+  it('余版等候取预计落墨格里最晚的可落墨时刻', () => {
+    const s = buildSample();
+    s.locked = true;
+    s.startedAtMs = 1_000_000;
+    s.prints.push({ plateId: 1, cells: [...s.plates[0].cells], atSec: 0 }); // 红 30 秒
+    const d = derive(s, 1_000_000 + 10_000);
+    const ready = plateReadiness(s.plates[1], d.layers, s.startedAtMs, 1_000_000 + 10_000);
+    expect(ready.readyAtSec).toBe(30);
+    expect(ready.remainSec).toBe(20);
+    expect(ready.cells).toHaveLength(6);
+  });
+
+  it('时间校验：整秒、不早于开印、不晚于当前、按序不递减', () => {
+    expect(validatePrintTime(5, 10, null)).toBeNull();
+    expect(validatePrintTime(3.5, 10, null)).toContain('整秒');
+    expect(validatePrintTime(11, 10, null)).toContain('当前');
+    expect(validatePrintTime(2, 10, 3)).toContain('不递减');
+    expect(validatePrintTime(8, 10, 3, 5)).toContain('晚于');
+  });
+
+  it('drySeconds / atSec 缺省按 0 处理（旧数据兼容）', () => {
+    const s = newState(1, 1);
+    s.plates = [{ id: 1, color: 'red', cells: [keyOf(0, 0)] }];
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0)] });
+    const marks = earlyPrintMarks(inkLayers(s.plates, s.prints), 0);
+    expect(marks).toHaveLength(0);
+  });
+});
+
+describe('被盖住的墨层仍要等满自己的干燥时间', () => {
+  it('旧层比最上层更晚干时，等候按旧层计', () => {
+    const s = newState(1, 1);
+    s.startedAtMs = 0;
+    s.plates = [
+      { id: 1, color: 'red', drySeconds: 100, cells: [keyOf(0, 0)] },
+      { id: 2, color: 'blue', drySeconds: 10, cells: [keyOf(0, 0)] },
+      { id: 3, color: 'yellow', drySeconds: 5, cells: [keyOf(0, 0)] },
+    ];
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0)], atSec: 0 }); // 红 0–100
+    s.prints.push({ plateId: 2, cells: [keyOf(0, 0)], atSec: 50 }); // 蓝 50–60
+    const layers = inkLayers(s.plates, s.prints);
+    // 若只看最上层会得 60；旧红层要到 100 秒，必须按 100 计
+    const ready = plateReadiness(s.plates[2], layers, 0, 55_000);
+    expect(ready.readyAtSec).toBe(100);
+    expect(ready.remainSec).toBe(45);
   });
 });

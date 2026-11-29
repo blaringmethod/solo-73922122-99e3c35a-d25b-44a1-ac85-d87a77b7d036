@@ -42,11 +42,15 @@ export interface Plate {
   id: number; // 版号，从 1 起
   color: ColorId;
   cells: CellKey[]; // 预计落墨格
+  /** 制版时填写的干燥秒数；旧数据缺省视为 0（瞬干） */
+  drySeconds?: number;
 }
 
 export interface PrintEvent {
   plateId: number;
   cells: CellKey[]; // 实印落墨格（可更正）
+  /** 距开印的整秒数；旧数据缺省视为 0 */
+  atSec?: number;
 }
 
 export interface State {
@@ -57,6 +61,8 @@ export interface State {
   plates: Plate[];
   /** 开印后色稿与色版固定 */
   locked: boolean;
+  /** 开印时刻（epoch ms）。开印后从此计时。 */
+  startedAtMs?: number | null;
   /** 实印记录，按登记顺序 */
   prints: PrintEvent[];
   /** 签样格 */
@@ -84,7 +90,16 @@ export function blankTarget(rows: number, cols: number): (ColorId | null)[][] {
 }
 
 export function newState(rows = 5, cols = 5): State {
-  return { rows, cols, target: blankTarget(rows, cols), plates: [], locked: false, prints: [], signed: [] };
+  return {
+    rows,
+    cols,
+    target: blankTarget(rows, cols),
+    plates: [],
+    locked: false,
+    startedAtMs: null,
+    prints: [],
+    signed: [],
+  };
 }
 
 export function sortCells(cells: Iterable<CellKey>): CellKey[] {
@@ -117,6 +132,171 @@ export function gridsEqual(a: (ColorId | null)[][], b: (ColorId | null)[][]): bo
     for (let c = 0; c < a[r].length; c++) if (a[r][c] !== b[r][c]) return false;
   }
   return true;
+}
+
+// ---------- 干燥计时、墨层与早印 ----------
+
+/** 实印时刻（距开印整秒）；旧数据缺省视为 0。 */
+export function atSecOf(ev: PrintEvent): number {
+  return Math.max(0, Math.floor(ev.atSec ?? 0));
+}
+
+/** 色版干燥秒数；旧数据缺省视为 0。 */
+export function drySecondsOf(plate: Plate | undefined): number {
+  return Math.max(0, Math.floor(plate?.drySeconds ?? 0));
+}
+
+/** 一层墨：某次实印在某格留下的一层。后印盖先印，但旧层仍保留可查。 */
+export interface InkLayer {
+  printIndex: number;
+  plateId: number;
+  color: ColorId;
+  /** 落墨时刻（距开印整秒） */
+  atSec: number;
+  drySec: number;
+  /** 干透时刻（距开印整秒） */
+  dryAtSec: number;
+}
+
+/** 每格的全部墨层，按实印顺序由下到上。 */
+export type CellLayers = Record<CellKey, InkLayer[]>;
+
+/** 按实印顺序逐层堆叠；被盖住的旧墨层也保留。 */
+export function inkLayers(plates: Plate[], prints: PrintEvent[]): CellLayers {
+  const byId = new Map(plates.map((p) => [p.id, p]));
+  const out: CellLayers = {};
+  prints.forEach((ev, i) => {
+    const plate = byId.get(ev.plateId);
+    if (!plate) return;
+    const atSec = atSecOf(ev);
+    const drySec = drySecondsOf(plate);
+    for (const k of ev.cells) {
+      (out[k] ??= []).push({
+        printIndex: i,
+        plateId: ev.plateId,
+        color: plate.color,
+        atSec,
+        drySec,
+        dryAtSec: atSec + drySec,
+      });
+    }
+  });
+  return out;
+}
+
+/** 早印标记：某次实印盖上去时，同格仍有没干的旧墨层。 */
+export interface EarlyMark {
+  cell: CellKey;
+  /** 盖上去的那次实印 */
+  printIndex: number;
+  plateId: number;
+  /** 这次实印时尚未干的旧层（等干后仍保留，可查） */
+  wetLayers: InkLayer[];
+  /** 其中到当前时刻仍未干的层 */
+  stillWetLayers: InkLayer[];
+  /** 旧层中最晚的干透时刻（距开印整秒） */
+  driesAtSec: number;
+}
+
+/**
+ * 找出压过湿墨的格。判据是「本次实印时旧层未干」，因此等干后标记仍可查；
+ * stillWetLayers 另给出当前是否还没干。
+ */
+export function earlyPrintMarks(layers: CellLayers, nowSec: number): EarlyMark[] {
+  const marks: EarlyMark[] = [];
+  for (const [cell, stack] of Object.entries(layers)) {
+    stack.forEach((cover, i) => {
+      const wetLayers = stack.slice(0, i).filter((l) => l.dryAtSec > cover.atSec);
+      if (wetLayers.length === 0) return;
+      marks.push({
+        cell,
+        printIndex: cover.printIndex,
+        plateId: cover.plateId,
+        wetLayers,
+        stillWetLayers: wetLayers.filter((l) => l.dryAtSec > nowSec),
+        driesAtSec: Math.max(...wetLayers.map((l) => l.dryAtSec)),
+      });
+    });
+  }
+  return marks.sort((a, b) => {
+    if (a.printIndex !== b.printIndex) return a.printIndex - b.printIndex;
+    const [ar, ac] = parseKey(a.cell);
+    const [br, bc] = parseKey(b.cell);
+    return ar !== br ? ar - br : ac - bc;
+  });
+}
+
+export interface CellReady {
+  cell: CellKey;
+  /** 当前最上层墨色；null 表示该格还是纸白 */
+  topColor: ColorId | null;
+  /** 可落墨时刻（距开印整秒）：要等该格最晚干透的一层 */
+  readyAtSec: number;
+  /** 该格墨层还有几秒干透（0 = 已干） */
+  remainSec: number;
+}
+
+export interface PlateReadiness {
+  /** 预计落墨格里最晚可落墨的时刻 */
+  readyAtSec: number;
+  /** 最早可印的钟点（epoch ms） */
+  readyAtMs: number;
+  /** 距可印还有几秒（0 = 现在可印） */
+  remainSec: number;
+  cells: CellReady[];
+}
+
+/**
+ * 余版等候：按该版的预计落墨格，逐格看何时可落墨，
+ * 取最晚者为整版最早可印时刻。
+ *
+ * 被盖住的旧墨层同样要等满自己的干燥时间：旧层没干时，新墨压上去会带起旧墨。
+ * 因此取该格所有墨层中最晚的干透时刻，而不只看最上层。
+ */
+export function plateReadiness(
+  plate: Plate,
+  layers: CellLayers,
+  startedAtMs: number | null | undefined,
+  nowMs: number,
+): PlateReadiness {
+  const start = startedAtMs ?? nowMs;
+  const nowSec = Math.max(0, (nowMs - start) / 1000);
+  const cells: CellReady[] = sortCells(new Set(plate.cells)).map((cell) => {
+    const stack = layers[cell] ?? [];
+    const top = stack[stack.length - 1];
+    const readyAtSec = stack.reduce((m, l) => Math.max(m, l.dryAtSec), 0);
+    return {
+      cell,
+      topColor: top?.color ?? null,
+      readyAtSec,
+      remainSec: Math.max(0, Math.ceil(readyAtSec - nowSec)),
+    };
+  });
+  const readyAtSec = cells.reduce((m, c) => Math.max(m, c.readyAtSec), 0);
+  const remainSec = Math.max(0, Math.ceil(readyAtSec - nowSec));
+  return { readyAtSec, readyAtMs: start + readyAtSec * 1000, remainSec, cells };
+}
+
+/** 实印时间校验：整秒、在开印至当前之间、按登记顺序不递减。 */
+export function validatePrintTime(
+  atSec: number,
+  nowSec: number,
+  prevAtSec: number | null,
+  nextAtSec: number | null = null,
+): string | null {
+  if (!Number.isFinite(atSec) || !Number.isInteger(atSec) || atSec < 0) return '请填写距开印的整秒数。';
+  if (atSec > nowSec) return `时间须在开印至当前（${nowSec}秒）之间。`;
+  if (prevAtSec !== null && atSec < prevAtSec) return `按登记顺序不递减，不能早于上一次实印的${prevAtSec}秒。`;
+  if (nextAtSec !== null && atSec > nextAtSec) return `按登记顺序不递减，不能晚于下一次实印的${nextAtSec}秒。`;
+  return null;
+}
+
+/** 把距开印秒数格式化为钟点 HH:MM:SS。 */
+export function clockAt(startedAtMs: number | null | undefined, atSec: number): string {
+  if (!startedAtMs) return '—';
+  const t = new Date(startedAtMs + atSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`;
 }
 
 function gridKey(g: (ColorId | null)[][]): string {
@@ -238,10 +418,16 @@ export interface Derived {
   /** 是否因误盖/签样不符/无解而撤下补印顺序 */
   withdrawn: boolean;
   reasons: string[];
+  /** 每格墨层（含被盖住的旧层） */
+  layers: CellLayers;
+  /** 早印：本次实印时同格还有湿墨 */
+  earlyMarks: EarlyMark[];
+  /** 早印格里当前仍没干的 */
+  wetEarlyCells: Set<CellKey>;
 }
 
 /** 由实印与签样推导全部展示信息；实印或签样有改动时重算（调用方每次渲染都调它）。 */
-export function derive(state: State): Derived {
+export function derive(state: State, nowMs: number = Date.now()): Derived {
   const { rows, cols, target, plates, prints } = state;
   const signed = new Set(state.signed);
   const paper = paperAfter(rows, cols, plates, prints);
@@ -255,6 +441,13 @@ export function derive(state: State): Derived {
   );
   const remaining = remainingPlates(plates, prints);
   const solved = gridsEqual(paper, target);
+
+  const layers = inkLayers(plates, prints);
+  const nowSec = state.startedAtMs ? Math.max(0, (nowMs - state.startedAtMs) / 1000) : 0;
+  const earlyMarks = earlyPrintMarks(layers, nowSec);
+  const wetEarlyCells = new Set<CellKey>(
+    earlyMarks.filter((m) => m.stillWetLayers.length > 0).map((m) => m.cell),
+  );
 
   const reasons: string[] = [];
   for (const m of misCover) {
@@ -282,5 +475,18 @@ export function derive(state: State): Derived {
     }
   }
 
-  return { paper, misCover, misCoverCells, signMismatch, remaining, solved, plan, withdrawn, reasons };
+  return {
+    paper,
+    misCover,
+    misCoverCells,
+    signMismatch,
+    remaining,
+    solved,
+    plan,
+    withdrawn,
+    reasons,
+    layers,
+    earlyMarks,
+    wetEarlyCells,
+  };
 }

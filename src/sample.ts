@@ -12,6 +12,7 @@ export function buildSample(): State {
     {
       id: 1,
       color: 'red',
+      drySeconds: 30,
       cells: [
         keyOf(0, 0), keyOf(0, 1), keyOf(0, 2),
         keyOf(1, 0), keyOf(1, 1), keyOf(1, 2),
@@ -21,6 +22,7 @@ export function buildSample(): State {
     {
       id: 2,
       color: 'blue',
+      drySeconds: 45,
       cells: [
         keyOf(1, 1), keyOf(1, 2), keyOf(1, 3),
         keyOf(2, 1), keyOf(2, 2), keyOf(2, 3),
@@ -29,6 +31,7 @@ export function buildSample(): State {
     {
       id: 3,
       color: 'yellow',
+      drySeconds: 20,
       cells: [keyOf(2, 2), keyOf(3, 2)],
     },
   ];
